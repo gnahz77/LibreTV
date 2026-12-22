@@ -121,6 +121,20 @@ describe('parseM3u8Playlist · mediaSequence 与 AES URI 绝对化', () => {
     expect(parsed.segments[2].aesConf?.uri).toBe('https://cdn.example.com/live/key2.bin');
     expect(parsed.segments[2].aesConf?.iv).toBeUndefined();
   });
+
+  it('把 AbortSignal 透传给清单请求，取消下载时能立即中止解析', async () => {
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.signal).toBe(controller.signal);
+      return new Response('#EXTM3U\n#EXTINF:4,\nseg.ts', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await parseM3u8Playlist('https://cdn.example.com/a.m3u8', 0, undefined, {
+      signal: controller.signal,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
 });
 
 const PLAYLIST = [
