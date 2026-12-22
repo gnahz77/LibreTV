@@ -126,10 +126,14 @@ export function DownloadManager({ isOpen, onClose }: { isOpen: boolean; onClose:
           void clearDownloadChunks(entry.id);
           toast(`《${entry.title}》下载完成`, 'success');
         })
-        .catch(async (err: Error) => {
+        .catch(async (err: unknown) => {
           if (abort.signal.aborted) return; // 用户取消：状态已在取消处理里写好
           await updateEntry(entry.id, { status: 'error' });
-          toast(`《${entry.title}》下载失败：${err.message}`, 'error');
+          // DOMException（如 WebCrypto OperationError）在部分浏览器里 message 为空，
+          // 必须回退 name，避免出现「下载失败：」后面什么都没有
+          const e = err as { message?: string; name?: string } | null;
+          const reason = e?.message || e?.name || String(err || '未知错误');
+          toast(`《${entry.title}》下载失败：${reason}`, 'error');
         })
         .finally(() => {
           running.current.delete(entry.id);

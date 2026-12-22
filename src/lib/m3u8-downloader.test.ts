@@ -6,9 +6,17 @@ const KEY = crypto.getRandomValues(new Uint8Array(16));
 const asBuf = (v: Uint8Array): BufferSource => v.buffer as ArrayBuffer;
 const PLAINTEXT = crypto.getRandomValues(new Uint8Array(188 * 3));
 
-async function encryptForIv(plaintext: BufferSource, iv: Uint8Array): Promise<ArrayBuffer> {
-  const cryptoKey = await crypto.subtle.importKey('raw', asBuf(KEY), 'AES-CBC', false, ['encrypt']);
+async function encryptWithKey(
+  plaintext: BufferSource,
+  key: Uint8Array,
+  iv: Uint8Array
+): Promise<ArrayBuffer> {
+  const cryptoKey = await crypto.subtle.importKey('raw', asBuf(key), 'AES-CBC', false, ['encrypt']);
   return crypto.subtle.encrypt({ name: 'AES-CBC', iv: asBuf(iv) }, cryptoKey, plaintext);
+}
+
+async function encryptForIv(plaintext: BufferSource, iv: Uint8Array): Promise<ArrayBuffer> {
+  return encryptWithKey(plaintext, KEY, iv);
 }
 
 afterEach(() => {
@@ -76,7 +84,7 @@ describe('parseM3u8Playlist · mediaSequence 与 AES URI 绝对化', () => {
 
     const parsed = await parseM3u8Playlist('https://cdn.example.com/live/index.m3u8');
     expect(parsed.mediaSequence).toBe(15);
-    expect(parsed.aesConf?.uri).toBe('https://cdn.example.com/live/key.bin');
+    expect(parsed.segments[0].aesConf?.uri).toBe('https://cdn.example.com/live/key.bin');
     expect(parsed.segments).toHaveLength(2);
     expect(parsed.segments[0].url).toBe('https://cdn.example.com/live/seg0.ts');
   });
@@ -88,6 +96,30 @@ describe('parseM3u8Playlist · mediaSequence 与 AES URI 绝对化', () => {
     );
     const parsed = await parseM3u8Playlist('https://cdn.example.com/a.m3u8');
     expect(parsed.mediaSequence).toBe(0);
+  });
+
+  it('METHOD=NONE 会清空当前密钥，后续 AES-128 再次恢复', async () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key1.bin",IV=0x11111111111111111111111111111111',
+      '#EXTINF:4,',
+      'enc1.ts',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:4,',
+      'clear.ts',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key2.bin"',
+      '#EXTINF:4,',
+      'enc2.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(playlist, { status: 200 })));
+
+    const parsed = await parseM3u8Playlist('https://cdn.example.com/live/index.m3u8');
+    expect(parsed.segments[0].aesConf?.uri).toBe('https://cdn.example.com/live/key1.bin');
+    expect(parsed.segments[0].aesConf?.iv).toBe('11111111111111111111111111111111');
+    expect(parsed.segments[1].aesConf).toBeUndefined();
+    expect(parsed.segments[2].aesConf?.uri).toBe('https://cdn.example.com/live/key2.bin');
+    expect(parsed.segments[2].aesConf?.iv).toBeUndefined();
   });
 });
 
@@ -279,5 +311,92 @@ describe('runDownloadJob · 源站缺片与存储错误', () => {
     await expect(runDownloadJob(jobOptions({ url: 'http://cdn.example.com/index.m3u8' }))).rejects.toThrow(
       /混合内容被拦截/
     );
+  });
+
+  it('AES-128 与 METHOD=NONE 混用且中途换 key：明文跳过解密、密文按各自密钥解密', async () => {
+    stubCaches();
+    const key2 = crypto.getRandomValues(new Uint8Array(16));
+    const iv1 = new Uint8Array(16).fill(0x11);
+    const iv2 = new Uint8Array(16).fill(0x22);
+    const cipher1 = await encryptWithKey(PLAINTEXT, KEY, iv1);
+    const cipher2 = await encryptWithKey(PLAINTEXT, key2, iv2);
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key1.bin",IV=0x11111111111111111111111111111111',
+      '#EXTINF:4,',
+      'enc1.ts',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:4,',
+      'clear.ts',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key2.bin",IV=0x22222222222222222222222222222222',
+      '#EXTINF:4,',
+      'enc2.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    const fetched: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        fetched.push(url);
+        if (url.endsWith('index.m3u8')) return new Response(playlist, { status: 200 });
+        if (url.endsWith('key1.bin')) return new Response(KEY, { status: 200 });
+        if (url.endsWith('key2.bin')) return new Response(key2, { status: 200 });
+        if (url.endsWith('enc1.ts')) return new Response(cipher1, { status: 200 });
+        if (url.endsWith('clear.ts')) return new Response(PLAINTEXT, { status: 200 });
+        if (url.endsWith('enc2.ts')) return new Response(cipher2, { status: 200 });
+        return new Response('', { status: 404 });
+      })
+    );
+    const writes: Uint8Array[] = [];
+    await runDownloadJob(
+      jobOptions({
+        target: {
+          kind: 'memory',
+          write: async (d) => void writes.push(d.slice()),
+          close: async () => {},
+          abort: async () => {},
+        },
+      })
+    );
+
+    const output = new Uint8Array(writes.reduce((n, c) => n + c.byteLength, 0));
+    let offset = 0;
+    for (const chunk of writes) {
+      output.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const expected = new Uint8Array(PLAINTEXT.byteLength * 3);
+    expected.set(PLAINTEXT, 0);
+    expected.set(PLAINTEXT, PLAINTEXT.byteLength);
+    expected.set(PLAINTEXT, PLAINTEXT.byteLength * 2);
+    expect(output).toEqual(expected);
+    // 两个不同密钥各取一次，不为每个分片重复请求
+    expect(fetched.filter((u) => u.endsWith('key1.bin'))).toHaveLength(1);
+    expect(fetched.filter((u) => u.endsWith('key2.bin'))).toHaveLength(1);
+  });
+
+  it('加密分片解密失败时给出可读错误，而不是空 message', async () => {
+    stubCaches();
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x00000000000000000000000000000000',
+      '#EXTINF:4,',
+      'bad.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('index.m3u8')) return new Response(playlist, { status: 200 });
+        if (url.endsWith('key.bin')) return new Response(KEY, { status: 200 });
+        // 密文长度不是 AES 块大小的整数倍，WebCrypto 必然抛 OperationError（Chrome 中 message 为空）
+        return new Response(new Uint8Array(15), { status: 200 });
+      })
+    );
+
+    const job = runDownloadJob(jobOptions());
+    await expect(job).rejects.toThrow(/分片 1 解密失败[\s\S]*建议更换来源/);
   });
 });

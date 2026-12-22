@@ -15,6 +15,13 @@ export interface ParsedSegment {
   url: string;
   /** EXTINF 时长（秒）；缺失时为 0 */
   duration: number;
+  /**
+   * 该分片生效的 AES 配置；明文分片为 undefined。
+   * 不少采集站正片用 AES-128、尾部或中插广告用 #EXT-X-KEY:METHOD=NONE，
+   * 只用单一 playlist 级 aesConf 会把明文分片也拿去解密（WebCrypto 抛 message 为空的
+   * OperationError，用户只看到「下载失败：」），因此按分片记录密钥状态。
+   */
+  aesConf?: AesConf;
 }
 
 export interface ParsedVariant {
@@ -34,8 +41,6 @@ export interface ParsedPlaylist {
   /** master 播放列表时非空（已按 preferredHeight 选档） */
   variants?: ParsedVariant[];
   segments: ParsedSegment[];
-  /** AES-128 解密参数；method=NONE 时为 undefined */
-  aesConf?: AesConf;
   /** 出现 EXT-X-BYTERANGE：分片为原文件切片，无法独立缓存，该集禁用缓存 */
   byterange: boolean;
   totalDuration: number;
@@ -88,11 +93,17 @@ function parseExtInf(line: string): number {
   return m ? parseFloat(m[1]) || 0 : 0;
 }
 
-function parseAesConf(line: string): AesConf | undefined {
-  const method = line.match(/METHOD=([^,]+)/)?.[1];
-  if (!method || method === 'NONE') return undefined;
+interface KeyLine {
+  method: string;
+  uri?: string;
+  iv?: string;
+}
+
+/** 解析 EXT-X-KEY 行；METHOD=NONE 也返回，供调用方清空当前密钥状态 */
+function parseKeyLine(line: string): KeyLine | undefined {
+  const method = line.match(/METHOD=([^,]+)/)?.[1]?.trim().toUpperCase();
+  if (!method) return undefined;
   const uri = line.match(/URI="([^"]+)"/)?.[1];
-  if (!uri) return undefined;
   const iv = line.match(/IV=0[xX]([0-9a-fA-F]+)/)?.[1];
   return { method, uri, iv };
 }
@@ -153,16 +164,19 @@ export async function parseM3u8Playlist(
 
   // —— media：分片 / 时长 / AES / BYTERANGE ——
   const segments: ParsedSegment[] = [];
-  let aesConf: AesConf | undefined;
+  let currentAes: AesConf | undefined;
   let byterange = false;
   let pendingDuration = 0;
   const mediaSequence = parseInt(text.match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/m)?.[1] || '0', 10) || 0;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-KEY')) {
-      // 取最后一次出现的 KEY（逐段换 key 的源不在支持范围）
-      const conf = parseAesConf(line);
-      if (conf) aesConf = { ...conf, uri: makeAbsolute(conf.uri, base) };
+      const key = parseKeyLine(line);
+      if (key?.method === 'NONE') {
+        currentAes = undefined;
+      } else if (key?.uri) {
+        currentAes = { method: key.method, uri: makeAbsolute(key.uri, base), iv: key.iv };
+      }
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE')) {
@@ -174,13 +188,16 @@ export async function parseM3u8Playlist(
       continue;
     }
     if (!line || line.startsWith('#')) continue;
-    segments.push({ url: makeAbsolute(line, base), duration: pendingDuration });
+    segments.push({
+      url: makeAbsolute(line, base),
+      duration: pendingDuration,
+      ...(currentAes ? { aesConf: currentAes } : {}),
+    });
     pendingDuration = 0;
   }
   if (!segments.length) throw new Error('m3u8 未解析到分片');
   return {
     segments,
-    aesConf,
     byterange,
     totalDuration: segments.reduce((sum, s) => sum + s.duration, 0),
     mediaSequence,

@@ -1,12 +1,12 @@
 import { isProxiedUri, PROXY_BASE } from './m3u8';
-import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
+import { parseM3u8Playlist, type ParsedPlaylist, type ParsedSegment } from './m3u8-parse';
 import { StreamingTransmuxer } from './mp4-transmuxer';
 
 /**
  * 整集离线下载：
  * - 分片并发下载（默认 8），单分片 3 次重试，已下载分片写入 Cache Storage
  *   （`libretv-dl-v1` 桶）实现网络层断点——中断后续传不再耗流量；
- * - AES-128 解密用 WebCrypto AES-CBC（HLS 标准），不引入 CryptoJS；
+ * - 按分片记录 AES-128 / METHOD=NONE，AES-CBC 解密用 WebCrypto（HLS 标准），不引入 CryptoJS；
  * - 输出：TS 直接顺序拼接；MP4 经 mux.js 流式转封装（边下边写，不聚整集）；
  * - 保存目标（FS Access / 内存）由调用方在用户手势内选好传入，本模块只管写。
  *
@@ -166,6 +166,36 @@ export async function decryptSegment(
   return crypto.subtle.decrypt({ name: 'AES-CBC', iv: iv as BufferSource }, cryptoKey, data);
 }
 
+type KeyStore = ReadonlyMap<string, ArrayBuffer>;
+
+/**
+ * 按分片解密：明文分片（METHOD=NONE）直接返回，只有声明了 AES-128 的分片才解密。
+ * WebCrypto 解密失败时抛 DOMException(OperationError)，Chrome/Edge 下 message 为空，
+ * 直接冒泡会让 UI 只显示「下载失败：」，因此在这里翻译成可操作文案。
+ */
+async function decryptIfNeeded(
+  data: ArrayBuffer,
+  segment: ParsedSegment,
+  indexZeroBased: number,
+  parsed: ParsedPlaylist,
+  keys: KeyStore
+): Promise<ArrayBuffer> {
+  const conf = segment.aesConf;
+  if (!conf) return data;
+  if (conf.method.toUpperCase() !== 'AES-128') {
+    throw new Error(`不支持的加密方式：${conf.method}，建议更换来源`);
+  }
+  const key = keys.get(conf.uri);
+  if (!key) throw new Error('缺少对应的解密密钥，建议更换来源');
+  try {
+    return await decryptSegment(data, key, conf.iv, parsed.mediaSequence, indexZeroBased);
+  } catch {
+    throw new Error(
+      `分片 ${indexZeroBased + 1} 解密失败（密钥或 IV 不匹配，或分片数据损坏），该来源无法完整下载，建议更换来源`
+    );
+  }
+}
+
 export interface DownloadJobOptions {
   taskId: string;
   url: string;
@@ -189,14 +219,14 @@ export interface DownloadJobOptions {
 async function runStreamingJob(ctx: {
   parsed: ParsedPlaylist;
   format: 'TS' | 'MP4';
-  aesKey?: ArrayBuffer;
+  keys: KeyStore;
   target: DownloadJobOptions['target'];
   pause: PauseResumeController;
   signal: AbortSignal;
   total: number;
   report: (current: number, total: number, status: DownloadProgress['status']) => void;
 }): Promise<void> {
-  const { parsed, format, aesKey, target, pause, signal, total, report } = ctx;
+  const { parsed, format, keys, target, pause, signal, total, report } = ctx;
   // MP4 转封装同样是流式的：push 一片立刻产出 fMP4 片段写出，无需聚合整集
   const transmuxer =
     format === 'MP4' ? new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration }) : undefined;
@@ -205,10 +235,7 @@ async function runStreamingJob(ctx: {
     await pause.waitIfPaused();
     const buffer = await fetchSegmentWithRetry(parsed.segments[i - 1].url, i, signal);
     if (!buffer) return;
-    let data: ArrayBuffer = buffer;
-    if (aesKey && parsed.aesConf) {
-      data = await decryptSegment(buffer, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
-    }
+    const data = await decryptIfNeeded(buffer, parsed.segments[i - 1], i - 1, parsed, keys);
     if (transmuxer) await transmuxer.pushAndTransmux(new Uint8Array(data));
     else await target.write(new Uint8Array(data));
     report(i, total, 'downloading');
@@ -288,18 +315,28 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   const total = parsed.segments.length;
   report(0, total, 'downloading');
 
-  // —— AES key 预取 ——
-  let aesKey: ArrayBuffer | undefined;
-  if (parsed.aesConf) {
-    const res = await fetch(parsed.aesConf.uri, { signal: jobSignal });
+  // —— AES key 预取：按 URI 去重，兼容同一清单里 AES-128 与 METHOD=NONE 混用 / 中途换 key ——
+  const keys = new Map<string, ArrayBuffer>();
+  for (const seg of parsed.segments) {
+    const conf = seg.aesConf;
+    if (!conf) continue;
+    if (conf.method.toUpperCase() !== 'AES-128') {
+      throw new Error(`不支持的加密方式：${conf.method}，建议更换来源`);
+    }
+    if (keys.has(conf.uri)) continue;
+    const res = await fetch(conf.uri, { signal: jobSignal });
     if (!res.ok) throw new Error(`解密密钥加载失败：HTTP ${res.status}`);
-    aesKey = await res.arrayBuffer();
+    const key = await res.arrayBuffer();
+    if (key.byteLength !== 16) {
+      throw new Error(`解密密钥长度异常（期望 16 字节，实际 ${key.byteLength} 字节），建议更换来源`);
+    }
+    keys.set(conf.uri, key);
   }
 
   // —— 无 Cache Storage（HTTP 页面 / 老浏览器）：退化为串行「边下边写」 ——
   // 没有断点、并发为 1，但功能可用；原先这条路径是直接失败的
   if (!supportsChunkCache()) {
-    await runStreamingJob({ parsed, format, aesKey, target, pause, signal: jobSignal, total, report });
+    await runStreamingJob({ parsed, format, keys, target, pause, signal: jobSignal, total, report });
     if (!jobSignal.aborted) report(total, total, 'done');
     return;
   }
@@ -364,10 +401,7 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
       await pause.waitIfPaused();
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
-      let data = await resp.arrayBuffer();
-      if (aesKey && parsed.aesConf) {
-        data = await decryptSegment(data, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
-      }
+      const data = await decryptIfNeeded(await resp.arrayBuffer(), parsed.segments[i - 1], i - 1, parsed, keys);
       await transmuxer.pushAndTransmux(new Uint8Array(data));
     }
     await transmuxer.finish();
@@ -377,10 +411,7 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
       await pause.waitIfPaused();
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
-      let data = await resp.arrayBuffer();
-      if (aesKey && parsed.aesConf) {
-        data = await decryptSegment(data, aesKey, parsed.aesConf.iv, parsed.mediaSequence, i - 1);
-      }
+      const data = await decryptIfNeeded(await resp.arrayBuffer(), parsed.segments[i - 1], i - 1, parsed, keys);
       await target.write(new Uint8Array(data));
     }
     await target.close();
