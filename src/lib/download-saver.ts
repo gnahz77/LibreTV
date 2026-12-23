@@ -30,6 +30,13 @@ export class UserCancelledError extends Error {
   }
 }
 
+export function blobFromChunks(chunks: Uint8Array[]): Blob {
+  // 传入的可能是带 byteOffset 的视图，必须按视图范围构造 Blob，不能直接用 c.buffer
+  return new Blob(
+    chunks.map((c) => new Uint8Array(c.buffer as ArrayBuffer, c.byteOffset, c.byteLength))
+  );
+}
+
 function memoryTarget(filename: string, confirmOverBytes = 500 * 1024 * 1024): SaveTarget {
   const chunks: Uint8Array[] = [];
   let bytes = 0;
@@ -37,7 +44,7 @@ function memoryTarget(filename: string, confirmOverBytes = 500 * 1024 * 1024): S
   const flush = () => {
     if (done) return;
     done = true;
-    const blob = new Blob(chunks.map((c) => c.buffer as ArrayBuffer));
+    const blob = blobFromChunks(chunks);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

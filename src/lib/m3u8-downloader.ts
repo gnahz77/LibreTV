@@ -7,7 +7,8 @@ import { StreamingTransmuxer } from './mp4-transmuxer';
  * - 分片并发下载（默认 8），单分片 3 次重试，已下载分片写入 Cache Storage
  *   （`libretv-dl-v1` 桶）实现网络层断点——中断后续传不再耗流量；
  * - 按分片记录 AES-128 / METHOD=NONE，AES-CBC 解密用 WebCrypto（HLS 标准），不引入 CryptoJS；
- * - 输出：TS 直接顺序拼接；MP4 经 mux.js 流式转封装（边下边写，不聚整集）；
+ * - 输出：TS 直接顺序拼接；MP4 经 mux.js 流式转封装，再整理成带完整 stbl 采样表的
+ *   普通 MP4（边下边写、不聚整集），保证手机自带播放器也能拖动进度条；
  * - 保存目标（FS Access / 内存）由调用方在用户手势内选好传入，本模块只管写。
  *
  * 文件层断点的现实约束：FS Access 句柄与内存 Blob 都活不过页面刷新，
@@ -227,7 +228,7 @@ async function runStreamingJob(ctx: {
   report: (current: number, total: number, status: DownloadProgress['status']) => void;
 }): Promise<void> {
   const { parsed, format, keys, target, pause, signal, total, report } = ctx;
-  // MP4 转封装同样是流式的：push 一片立刻产出 fMP4 片段写出，无需聚合整集
+  // MP4 转封装同样是流式的：push 一片立刻转成可写出的普通 MP4 数据，无需聚合整集
   const transmuxer =
     format === 'MP4' ? new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration }) : undefined;
   for (let i = 1; i <= total; i++) {
@@ -393,8 +394,7 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   // —— 顺序写出（转封装 / 拼接） ——
   report(total, total, 'processing');
   if (format === 'MP4') {
-    // 传入整集时长：mux.js 恒把 moov 时长写成 0xFFFFFFFF（timescale 90000
-    // → 播放器显示 13:15:21），必须在写出 initSegment 前回填真实值
+    // 时长由实际采样表算出；清单总时长只作为极端空源时的兜底
     const transmuxer = new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration });
     for (let i = 1; i <= total; i++) {
       if (jobSignal.aborted) return;

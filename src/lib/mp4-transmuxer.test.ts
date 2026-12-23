@@ -66,4 +66,38 @@ describe('patchInitSegmentDuration', () => {
     patchInitSegmentDuration(init, 60);
     expect(readU32(init, MVHD_PAYLOAD + 16)).toBe(0xffffffff);
   });
+
+  it('同时回填每条轨 mdhd 的时长，并按各自 timescale 换算', () => {
+    const ftyp = box('ftyp', new Uint8Array([0x69, 0x73, 0x6f, 0x6d]));
+    const mvhd = box('mvhd', fullBox([0, 0, 90_000, 0xffffffff]));
+    const makeTrak = (timescale: number) =>
+      box(
+        'trak',
+        box('tkhd', fullBox([0, 0, 1, 0, 0xffffffff])),
+        box('mdia', box('mdhd', fullBox([0, 0, timescale, 0xffffffff])))
+      );
+    const moov = box('moov', mvhd, makeTrak(90_000), makeTrak(44_100));
+    const init = new Uint8Array(ftyp.length + moov.length);
+    init.set(ftyp, 0);
+    init.set(moov, ftyp.length);
+
+    const patched = patchInitSegmentDuration(init, 120);
+    const offsets: number[] = [];
+    for (let i = 0; i + 4 <= patched.length; i++) {
+      if (
+        patched[i] === 0x6d &&
+        patched[i + 1] === 0x64 &&
+        patched[i + 2] === 0x68 &&
+        patched[i + 3] === 0x64
+      ) {
+        offsets.push(i + 4);
+        i += 3;
+      }
+    }
+    expect(offsets).toHaveLength(2);
+    expect(readU32(patched, offsets[0] + 16)).toBe(120 * 90_000);
+    expect(readU32(patched, offsets[1] + 16)).toBe(120 * 44_100);
+    // 原缓冲不能被污染
+    expect(readU32(init, offsets[0] + 16)).toBe(0xffffffff);
+  });
 });
